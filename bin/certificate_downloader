@@ -1,0 +1,137 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'bundler/setup'
+require 'wechatpay'
+require 'optparse'
+require 'json'
+
+# WeChat Pay Certificate Downloader for Ruby SDK
+class CertificateDownloader
+  def initialize(options)
+    @options = options
+    @client = build_client
+  end
+
+  def download
+    puts '开始下载微信支付平台证书...'
+
+    begin
+      response = @client.v3.certificates.get
+
+      if response && response['data']
+        certificates = response['data']
+        puts "发现 #{certificates.length} 个证书"
+
+        certificates.each_with_index do |cert_info, index|
+          serial = cert_info['serial_no']
+          encrypted_cert = cert_info['encrypt_certificate']
+
+          puts "处理证书 #{index + 1}: #{serial}"
+
+          # 解密证书
+          plaintext_cert = decrypt_certificate(encrypted_cert)
+
+          # 保存证书文件
+          filename = @options[:output] || "wechatpay_#{serial}.pem"
+          save_certificate(plaintext_cert, filename, index)
+
+          puts "证书已保存到: #{filename}"
+        end
+
+        puts '证书下载完成！'
+      else
+        puts '未获取到证书数据'
+      end
+    rescue WeChatPay::Exception::WeChatPayException => e
+      puts "下载失败: #{e.message}"
+      exit 1
+    end
+  end
+
+  private
+
+  def build_client
+    config = {
+      mchid: @options[:mchid],
+      serial: @options[:serial],
+      private_key: load_private_key,
+      certs: {} # 初次下载时为空
+    }
+
+    WeChatPay::Builder.factory(config)
+  end
+
+  def load_private_key
+    if File.exist?(@options[:private_key])
+      File.read(@options[:private_key])
+    else
+      @options[:private_key]
+    end
+  end
+
+  def decrypt_certificate(encrypted_cert)
+    # 使用 API v3 密钥解密证书
+    WeChatPay::Crypto::AesGcm.decrypt(
+      encrypted_cert['ciphertext'],
+      @options[:api_v3_key],
+      encrypted_cert['nonce'],
+      encrypted_cert['associated_data']
+    )
+  end
+
+  def save_certificate(cert_content, base_filename, index)
+    filename = if index > 0
+                 base_filename.sub('.pem', "_#{index}.pem")
+               else
+                 base_filename
+               end
+
+    File.write(filename, cert_content)
+  end
+end
+
+# 命令行选项解析
+options = {}
+OptionParser.new do |opts|
+  opts.banner = "用法: #{$0} [选项]"
+
+  opts.on('-m', '--mchid MCHID', '商户号') do |mchid|
+    options[:mchid] = mchid
+  end
+
+  opts.on('-s', '--serial SERIAL', '商户API证书序列号') do |serial|
+    options[:serial] = serial
+  end
+
+  opts.on('-k', '--private-key KEY_PATH', '商户API私钥文件路径') do |key_path|
+    options[:private_key] = key_path
+  end
+
+  opts.on('-a', '--api-v3-key API_V3_KEY', 'API v3密钥') do |api_key|
+    options[:api_v3_key] = api_key
+  end
+
+  opts.on('-o', '--output OUTPUT_FILE', '输出证书文件路径 (默认: wechatpay_{serial}.pem)') do |output|
+    options[:output] = output
+  end
+
+  opts.on('-h', '--help', '显示帮助信息') do
+    puts opts
+    exit
+  end
+end.parse!
+
+# 验证必需参数
+required_options = %i[mchid serial private_key api_v3_key]
+missing_options = required_options.select { |opt| options[opt].nil? }
+
+unless missing_options.empty?
+  puts "错误: 缺少必需参数: #{missing_options.join(', ')}"
+  puts '使用 -h 查看帮助信息'
+  exit 1
+end
+
+# 下载证书
+downloader = CertificateDownloader.new(options)
+downloader.download
